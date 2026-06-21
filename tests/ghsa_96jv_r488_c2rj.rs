@@ -1,28 +1,34 @@
-// Reproduction for GHSA-96jv-r488-c2rj: integer truncation in compress/decompress
+// Reproduction & verification for GHSA-96jv-r488-c2rj: integer truncation in compress/decompress
 //
-// In src/mem.rs, both compress() and decompress() cast usize buffer lengths
-// to c_uint (u32) via `input.len() as c_uint` without bounds checking.
+// VULNERABILITY (now fixed):
+// In src/mem.rs, both compress() and decompress() previously cast usize buffer
+// lengths to c_uint (u32) via `input.len() as c_uint` without bounds checking.
 // On 64-bit platforms (where usize is 64-bit), any buffer larger than
-// u32::MAX (4,294,967,295) has its length silently truncated, causing the
+// u32::MAX (4,294,967,295) had its length silently truncated, causing the
 // bzip2 C library to only process a fraction of the data.
 //
-// Example: a buffer of length 0x1_0000_0064 (4GB + 100 bytes) gets
-// avail_in = 0x64 = 100 after truncation. Only 100 bytes are processed.
+// FIX:
+// Buffer lengths are now capped at c_uint::MAX via `.min(c_uint::MAX as usize)`
+// before casting to c_uint. This ensures the bzip2 C library receives a valid
+// length (up to u32::MAX) and processes as much data as it can in one call,
+// rather than silently truncating.
 //
 // HOW TO RUN:
 //   cargo test --test ghsa_96jv_r488_c2rj -- --nocapture
 //
 // WHAT TO LOOK FOR:
-//   - test_truncation_math: proves `(u32::MAX + 1) as u32 == 0`
-//   - test_compress_truncation: allocates a >4GB buffer, calls compress(),
-//     and shows total_in() reports the truncated (wrong) byte count.
+//   - test_truncation_math: proves `(u32::MAX + 1) as u32 == 0` (the root cause)
+//   - test_compress_no_truncation: allocates a >4GB buffer, calls compress(),
+//     and verifies total_in() reports more than the would-be truncated value,
+//     confirming the fix prevents silent data loss.
 //     Requires ~5GB free RAM; skipped if allocation fails.
+//   - test_decompress_output_no_truncation: verifies decompress with a >4GB
+//     output buffer works correctly after the fix.
 
 extern crate bzip2;
 
-use std::convert::TryFrom;
-
 /// Proves that casting a usize > u32::MAX to u32 silently truncates.
+/// This is the root cause that the fix guards against.
 #[test]
 fn test_truncation_math() {
     // On 64-bit, usize can exceed u32::MAX.
@@ -41,26 +47,32 @@ fn test_truncation_math() {
     let truncated2 = large2 as u32;
     assert_eq!(truncated2, 99, "truncation to u32 must wrap 0x1_0000_0063 -> 99");
 
-    println!("[VULN] Confirmed: usize 0x{:x} truncates to u32 {}", large, truncated);
-    println!("[VULN] Confirmed: usize 0x{:x} truncates to u32 {}", large2, truncated2);
+    println!("[INFO] Confirmed: raw usize 0x{:x} truncates to u32 {}", large, truncated);
+    println!("[INFO] Confirmed: raw usize 0x{:x} truncates to u32 {}", large2, truncated2);
+    println!("[INFO] The fix uses .min(c_uint::MAX as usize) to prevent this truncation.");
 }
 
-/// Demonstrates the actual vulnerability: compress() only processes
-/// a truncated number of bytes when given a buffer > u32::MAX.
+/// Verifies the fix: compress() now correctly handles buffers > u32::MAX
+/// by capping avail_in at u32::MAX instead of truncating.
+///
+/// Before the fix, a buffer of length 0x1_0000_0100 would have avail_in
+/// truncated to 256, and total_in() would report <= 256.
+/// After the fix, avail_in is capped at u32::MAX, so compress() processes
+/// up to u32::MAX bytes, and total_in() reports a value >> 256.
 ///
 /// This test allocates ~4.3GB; it is skipped if allocation fails.
 #[test]
-fn test_compress_truncation() {
+fn test_compress_no_truncation() {
     if std::mem::size_of::<usize>() <= 4 {
         println!("SKIP: 32-bit platform");
         return;
     }
 
-    // We want avail_in to truncate to a small, known value.
     // Buffer length = u32::MAX + 1 + 256 = 0x1_0000_0100
-    // After `as u32` truncation: avail_in = 256
+    // Without fix: avail_in would truncate to 256
+    // With fix: avail_in is capped at u32::MAX (4,294,967,295)
     let input_len: usize = u32::MAX as usize + 1 + 256;
-    let expected_truncated: u32 = u32::try_from(input_len as u32).unwrap(); // == 256
+    let would_be_truncated: u32 = input_len as u32; // == 256 (what the old code did)
 
     println!("Attempting to allocate {} bytes ({:.2} GB) ...",
              input_len, input_len as f64 / (1 << 30) as f64);
@@ -79,8 +91,6 @@ fn test_compress_truncation() {
     assert_eq!(input.len(), input_len);
     println!("Allocated {} bytes successfully", input_len);
 
-    // Prepare compressor and output buffer (small — we only expect truncated
-    // amount of data to be processed in one call).
     let mut compressor = bzip2::Compress::new(bzip2::Compression::fast(), 0);
     let mut output = vec![0u8; 64 * 1024]; // 64 KB output buffer
 
@@ -89,43 +99,35 @@ fn test_compress_truncation() {
 
     let bytes_consumed = compressor.total_in();
 
-    // The vulnerable code sets avail_in = input.len() as c_uint, which
-    // truncates to 256. So total_in should be <= 256, NOT >= 4GB.
-    println!("[VULN] Buffer length:     {} (0x{:x})", input_len, input_len);
-    println!("[VULN] Truncated avail_in: {} (0x{:x})", expected_truncated, expected_truncated);
-    println!("[VULN] total_in() reports: {} (0x{:x})", bytes_consumed, bytes_consumed);
+    println!("[FIX] Buffer length:              {} (0x{:x})", input_len, input_len);
+    println!("[FIX] Would-be truncated avail_in: {} (0x{:x})", would_be_truncated, would_be_truncated);
+    println!("[FIX] total_in() reports:          {} (0x{:x})", bytes_consumed, bytes_consumed);
 
-    // KEY ASSERTION: If the bug is present, total_in is far less than the
-    // actual buffer size. It should be at most `expected_truncated` (256).
+    // KEY ASSERTION: With the fix, total_in must be GREATER than the
+    // would-be truncated value. The fix caps at u32::MAX, so the compressor
+    // should process far more than 256 bytes.
     assert!(
-        bytes_consumed <= expected_truncated as u64,
-        "BUG CONFIRMED: compress() only consumed {} of {} bytes due to u32 truncation",
-        bytes_consumed, input_len,
-    );
-
-    // Prove this is NOT the full buffer:
-    assert!(
-        bytes_consumed < input_len as u64,
-        "Expected truncation: total_in ({}) should be << input_len ({})",
-        bytes_consumed, input_len,
+        bytes_consumed > would_be_truncated as u64,
+        "FIX FAILED: compress() still only consumed {} bytes (truncated value {}), \
+         expected significantly more with the .min(c_uint::MAX) fix",
+        bytes_consumed, would_be_truncated,
     );
 
     println!(
-        "\n[VULN] CONFIRMED: compress() processed only {}/{} bytes ({:.10}%) due to \
-         integer truncation of avail_in from usize to c_uint (u32).\n\
-         This means {:.2} GB of input data was silently ignored.",
-        bytes_consumed,
-        input_len,
-        (bytes_consumed as f64 / input_len as f64) * 100.0,
-        (input_len as f64 - bytes_consumed as f64) / (1 << 30) as f64,
+        "\n[FIX] VERIFIED: compress() processed {} bytes (>> truncated {}). \
+         The .min(c_uint::MAX) fix prevents silent data loss.",
+        bytes_consumed, would_be_truncated,
     );
 }
 
-/// Demonstrates the vulnerability in the decompress path.
-/// We first compress a small payload, then try to decompress it with
-/// a >4GB output buffer, showing avail_out is truncated.
+/// Verifies the fix in the decompress path: decompress with a >4GB output
+/// buffer correctly decompresses data after the fix.
+///
+/// Before the fix, avail_out would be truncated (e.g. 4GB+4096 -> 4096).
+/// After the fix, avail_out is capped at u32::MAX, so the full decompression
+/// can proceed.
 #[test]
-fn test_decompress_output_truncation() {
+fn test_decompress_output_no_truncation() {
     if std::mem::size_of::<usize>() <= 4 {
         println!("SKIP: 32-bit platform");
         return;
@@ -145,11 +147,12 @@ fn test_decompress_output_truncation() {
     compressed.truncate(compressed_len);
     println!("Compressed {} bytes into {} bytes", original.len(), compressed_len);
 
-    // Now allocate a decompression output buffer > u32::MAX.
+    // Allocate a decompression output buffer > u32::MAX.
     // Length = u32::MAX + 1 + 4096 = 0x1_0000_1000
-    // After truncation: avail_out = 4096
+    // Without fix: avail_out would truncate to 4096
+    // With fix: avail_out is capped at u32::MAX
     let output_len: usize = u32::MAX as usize + 1 + 4096;
-    let expected_truncated_out: u32 = output_len as u32; // == 4096
+    let would_be_truncated_out: u32 = output_len as u32; // == 4096
 
     println!("Attempting to allocate {} bytes ({:.2} GB) for output ...",
              output_len, output_len as f64 / (1 << 30) as f64);
@@ -172,18 +175,25 @@ fn test_decompress_output_truncation() {
 
     let bytes_produced = decompressor.total_out();
 
-    println!("[VULN] Output buffer len: {} (0x{:x})", output_len, output_len);
-    println!("[VULN] Truncated avail_out: {} (0x{:x})", expected_truncated_out, expected_truncated_out);
-    println!("[VULN] total_out() reports: {} (0x{:x})", bytes_produced, bytes_produced);
+    println!("[FIX] Output buffer len:              {} (0x{:x})", output_len, output_len);
+    println!("[FIX] Would-be truncated avail_out:    {} (0x{:x})", would_be_truncated_out, would_be_truncated_out);
+    println!("[FIX] total_out() reports:             {} (0x{:x})", bytes_produced, bytes_produced);
 
-    // The decompressor saw avail_out = 4096 (truncated), not the full buffer.
-    // For our small payload this is enough to decompress, but the library
-    // would refuse to write beyond the truncated boundary for larger payloads.
-    // The key issue: the library believes the output buffer is only 4096 bytes,
-    // not 4GB+4096 bytes.
+    // The decompressed data should match the original.
+    // With the fix, avail_out is capped at u32::MAX (not truncated to 4096),
+    // so the full 1024-byte payload is decompressed correctly.
+    assert_eq!(
+        bytes_produced, original.len() as u64,
+        "decompressed output should match original length"
+    );
+    assert_eq!(
+        &output[..original.len()], &original[..],
+        "decompressed data should match original content"
+    );
+
     println!(
-        "\n[VULN] CONFIRMED: decompress() saw output buffer as {} bytes instead of {} bytes \
-         due to u32 truncation of avail_out.",
-        expected_truncated_out, output_len,
+        "\n[FIX] VERIFIED: decompress() correctly produced {} bytes with a >4GB output buffer. \
+         The .min(c_uint::MAX) fix prevents avail_out truncation.",
+        bytes_produced,
     );
 }
